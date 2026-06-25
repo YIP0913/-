@@ -1,0 +1,92 @@
+// === 0050 權值股策略：雙向訊號監控系統 V2.0 (10日線無差別出場版) ===
+
+input: HighPeriod(20, "價突破天數"), VolBasePeriod(20, "量對比基期天數");
+input: ExitPeriod(10, "移動停利天數");
+input: IndustrySymbol("TSE.TW", "對應細產業指數代碼"); 
+input: ChipPeriod(5, "籌碼檢視區間天數"), ChipRequired(3, "區間內最少買超天數");
+input: VolRatioLimit(1.2, "量能突破倍數");
+
+variable: maxHigh(0), minLow(0), exitLine(0), volMABase(0), volRatio(0);
+variable: indClose(0), indMA20(0);
+variable: fBuyCount(0), itBuyCount(0), i(0);
+variable: totalScore(0);
+variable: LastTriggerDate(0); // 防重複發送機制（日期）
+variable: LastTriggerTime(0); // 防重複發送機制（時間）
+variable: logContent("");      
+variable: isTriggered(false);
+
+// === 1. 基礎技術面與量能計算 ===
+maxHigh = Highest(High[1], HighPeriod); 
+exitLine = Lowest(Low, ExitPeriod);     
+volMABase = Average(Volume, VolBasePeriod); 
+
+if volMABase > 0 then volRatio = Volume / volMABase else volRatio = 0;
+
+// === 2. 產業環境判斷 ===
+indClose = GetSymbolField(IndustrySymbol, "收盤價", "D");
+indMA20 = Average(indClose, 20);
+variable: state_Industry(false);
+state_Industry = indClose > indMA20; 
+
+// === 3. 法人籌碼判斷 ===
+fBuyCount = 0;
+itBuyCount = 0;
+for i = 1 to ChipPeriod begin
+    if GetField("外資買賣超", "D")[i] > 0 then fBuyCount = fBuyCount + 1;
+    if GetField("投信買賣超", "D")[i] > 0 then itBuyCount = itBuyCount + 1;
+end;
+variable: state_Chips(false);
+state_Chips = (fBuyCount >= ChipRequired) or (itBuyCount >= ChipRequired);
+
+// === 4. 觸發板機 ===
+variable: trigger_Price(false), trigger_Volume(false);
+trigger_Price = Close > maxHigh;        
+trigger_Volume = volRatio >= VolRatioLimit; 
+
+// === 5. 量能計分系統 (Buy 訊號專用) ===
+totalScore = 0;
+if state_Industry and state_Chips and trigger_Price and trigger_Volume then begin
+    totalScore = 50; 
+    if volRatio >= 2.0 then totalScore = totalScore + 30
+    else if volRatio >= 1.5 then totalScore = totalScore + 20
+    else if volRatio >= 1.2 then totalScore = totalScore + 10;
+    if (fBuyCount >= ChipRequired) and (itBuyCount >= ChipRequired) then totalScore = totalScore + 20;
+end;
+
+// === 6. 正式盤中即時警示與實體檔案輸出 ===
+isTriggered = false;
+logContent = "";
+
+// ?? 【通路 A：買進判斷】
+if totalScore > 0 and (date <> LastTriggerDate or time <> LastTriggerTime) then begin
+    isTriggered = true;
+    Ret = 1;
+    logContent = NumToStr(date, 0) + "," 
+               + NumToStr(time, 0) + "," 
+               + "Buy," 
+               + symbol + "," 
+               + SymbolName + "," 
+               + NumToStr(Close, 2) + "," 
+               + NumToStr(totalScore, 0);
+end;
+
+// ?? 【通路 B：賣出判斷（無差別跌破 10 日線）】
+// 判斷當前價格跌破前一根 K 棒算出的 10 日最低點防線
+if Close < exitLine[1] and (date <> LastTriggerDate or time <> LastTriggerTime) then begin
+    isTriggered = true;
+    Ret = 1;
+    logContent = NumToStr(date, 0) + "," 
+               + NumToStr(time, 0) + "," 
+               + "Sell," 
+               + symbol + "," 
+               + SymbolName + "," 
+               + NumToStr(Close, 2) + "," 
+               + "0"; // 賣出不計分，給 0 分
+end;
+
+// ?? 實體寫入與時間鎖定
+if isTriggered then begin
+    Print(File("C:\XQ_Signal\falcon_log.txt"), logContent);
+    LastTriggerDate = date; 
+    LastTriggerTime = time;
+end;
