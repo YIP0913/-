@@ -1,0 +1,105 @@
+// === 0050 權值股策略：動能計分與雙重防護系統 V1.0 (原始回測版) ===
+
+input: HighPeriod(20, "價突破天數"), VolBasePeriod(20, "量對比基期天數");
+input: ExitPeriod(10, "移動停利天數");
+input: IndustrySymbol("TSE.TW", "對應細產業指數代碼"); // 預設改為大盤，避免回測卡死
+input: ChipPeriod(5, "籌碼檢視區間天數"), ChipRequired(3, "區間內最少買超天數");
+input: TrailingStart(20, "啟動回撤防護的獲利門檻(%)"); // 預設 20%
+input: TrailingDrop(8, "高點回撤停利門檻(%)");         // 預設 8%
+input: VolRatioLimit(1.2, "量能突破倍數");
+
+// === 變數宣告 ===
+variable: maxHigh(0), minLow(0), exitLine(0), volMABase(0), volRatio(0);
+variable: indClose(0), indMA20(0);
+variable: fBuyCount(0), itBuyCount(0), i(0);
+variable: totalScore(0);
+
+// 部位控管與停利變數
+variable: highestP(0);         // 紀錄進場後的最高價
+variable: parachuteArmed(false);   // 降落傘是否已啟動 (True/False)
+variable: profitPct(0);
+
+// === 1. 基礎技術面與量能計算 ===
+maxHigh = Highest(High[1], HighPeriod); 
+exitLine = Lowest(Low, ExitPeriod);     
+volMABase = Average(Volume, VolBasePeriod); 
+
+// 量能計算：常態當前累積成交量對比均量
+if volMABase > 0 then volRatio = Volume / volMABase else volRatio = 0;
+
+// === 2. Environment A：產業多頭 (或大盤多頭) ===
+indClose = GetSymbolField(IndustrySymbol, "收盤價", "D");
+indMA20 = Average(indClose, 20);
+variable: state_Industry(false);
+state_Industry = indClose > indMA20; 
+
+// === 3. Environment B：籌碼區間吸籌 (從 1 開始避開盤中錯誤) ===
+fBuyCount = 0;
+itBuyCount = 0;
+for i = 1 to ChipPeriod begin
+    if GetField("外資買賣超", "D")[i] > 0 then fBuyCount = fBuyCount + 1;
+    if GetField("投信買賣超", "D")[i] > 0 then itBuyCount = itBuyCount + 1;
+end;
+variable: state_Chips(false);
+state_Chips = (fBuyCount >= ChipRequired) or (itBuyCount >= ChipRequired);
+
+// === 4. 觸發板機 ===
+variable: trigger_Price(false), trigger_Volume(false);
+trigger_Price = Close > maxHigh;        
+trigger_Volume = volRatio >= VolRatioLimit; 
+
+// === 5. 量能計分系統 (Scoring) ===
+totalScore = 0;
+if state_Industry and state_Chips and trigger_Price and trigger_Volume then begin
+    totalScore = 50; // 基本門檻過關：50分起跳
+
+    // 加分項 A：量能爆發力 (最高 +30 分)
+    if volRatio >= 2.0 then 
+        totalScore = totalScore + 30
+    else if volRatio >= 1.5 then 
+        totalScore = totalScore + 20
+    else if volRatio >= 1.2 then 
+        totalScore = totalScore + 10;
+
+    // 加分項 B：土洋共振籌碼 (最高 +20 分)
+    if (fBuyCount >= ChipRequired) and (itBuyCount >= ChipRequired) then
+        totalScore = totalScore + 20;
+end;
+
+// === 綜合進出場訊號管理 ===
+if Position = 0 then begin
+    // === 進場邏輯 ===
+    if totalScore > 0 then begin
+        SetPosition(1, Market); 
+        highestP = High;         
+        parachuteArmed = false;  
+        
+        // ?? 交易腳本專用格式：File("路徑=內容")
+        File("C:\XQ_Signal\falcon_log.txt=" + NumToStr(date,0) + "," + NumToStr(time,0) + "," + "Buy" + "," + symbol + "," + SymbolName + "," + NumToStr(Close,2) + "," + NumToStr(totalScore,0));
+    end;
+
+end else begin
+    // === 出場邏輯 (雙重防護網) ===
+    if High > highestP then highestP = High;
+
+    if FilledAvgPrice > 0 then 
+        profitPct = (Close / FilledAvgPrice - 1) * 100
+    else 
+        profitPct = 0;
+
+    if profitPct >= TrailingStart then 
+        parachuteArmed = true;
+
+    // ??? 防線 B：高空降落傘停利
+    if parachuteArmed and Close <= highestP * (1 - TrailingDrop / 100) then begin
+        SetPosition(0, Market); 
+        parachuteArmed = false; 
+        File("C:\XQ_Signal\falcon_log.txt=" + NumToStr(date,0) + "," + NumToStr(time,0) + "," + "Sell" + "," + symbol + "," + SymbolName + "," + NumToStr(Close,2) + ",0");
+    end 
+    // ??? 防線 A：地板防禦 (跌破 10 日低點)
+    else if Close < exitLine[1] then begin
+        SetPosition(0, Market); 
+        parachuteArmed = false; 
+        File("C:\XQ_Signal\falcon_log.txt=" + NumToStr(date,0) + "," + NumToStr(time,0) + "," + "Sell" + "," + symbol + "," + SymbolName + "," + NumToStr(Close,2) + ",0");
+    end;
+end;
